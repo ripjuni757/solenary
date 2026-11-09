@@ -42,12 +42,13 @@
   const monday=d=>plusDays(d,-((d.getDay()+6)%7));
   const fmt=(d,opts)=>new Intl.DateTimeFormat('en-US',opts).format(d);
   const make=(mode,drop,notice='',variant='')=>({mode,drop,notice,variant});
+  // One-week school-announced drop flop (Nov 9–13, 2026): Math and World Language swap Nov 10–13.
   const printed={
     '2026-11-09':make('six','Social Studies Drop','Six-block / Success Day','core'),
-    '2026-11-10':make('1','World Language Drop'),
-    '2026-11-11':make('2','World Language Drop (E, F)'),
-    '2026-11-12':make('3','Math Drop'),
-    '2026-11-13':make('1','Math Drop (A, C)'),
+    '2026-11-10':make('1','Math Drop'),
+    '2026-11-11':make('2','Math Drop (E, F)'),
+    '2026-11-12':make('3','World Language Drop'),
+    '2026-11-13':make('1','World Language Drop (A, C)'),
     '2026-11-16':make('2','Social Studies Drop'),
     '2026-11-17':make('3','Social Studies Drop (D, B)'),
     '2026-11-18':make('six','Arts Drop','Six-block day','student'),
@@ -255,7 +256,7 @@
   function render(){
     const end=plusDays(week,6);const sameMonth=week.getMonth()===end.getMonth();
     $('weekRange').textContent=sameMonth?`${fmt(week,{month:'long'})} ${week.getDate()}–${end.getDate()}, ${week.getFullYear()}`:`${fmt(week,{month:'short',day:'numeric'})} – ${fmt(end,{month:'short',day:'numeric',year:'numeric'})}`;
-    $('weekStatus').textContent='Use the arrows to move week by week. Click a school day to edit its priorities or schedule.';
+    $('weekStatus').textContent=dateKey(week)==='2026-11-09' ? 'School update: Math and World Language drops switched November 10–13 for the November 12 conference. Tap a class to view assignments.' : 'Use the arrows to move week by week. Click a school day to edit its priorities or schedule.';
     let html='';
     for(let i=0;i<5;i++){
       const d=plusDays(week,i), k=dateKey(d), spec=daySpec(k), active=k===chosen;
