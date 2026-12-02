@@ -2,6 +2,10 @@
 
 Navy-and-gold personal planner with weekly and monthly calendars, recurring events, work/school hours, collaboration, feedback, and a private administration page.
 
+## v13: Assignment tracker & study plans
+
+The Cannon US Planner now tracks every assignment to completion: an assignment tracker with overdue/completed filters, quick add (press **N**) with "next class" due dates, one-click delete with Undo, per-assignment progress bars, and a study-plan builder that turns a test's topics and your understanding of each into a day-by-day schedule. The plan logic lives in `study-plan.js`. No SQL changes are required.
+
 ## Admin panel improvements
 
 Added user-account information and usage statistics to the administrator dashboard. The site displays its data collection practices in `privacy.html` and on the login and settings screens.
