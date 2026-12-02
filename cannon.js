@@ -450,8 +450,37 @@
     else if(e.target.matches('[data-step-toggle]')){const [id,sid]=e.target.dataset.stepToggle.split('|');toggleStep(id,sid,e.target.checked,e.target);}
   });
 
+  // ---------- Plan helpers shared by the add form and the plan window ----------
+  const levelPickerHTML=(topics,assessment)=>topics.length?`<div class="c-plan-levels-head"><span>${assessment?'Topic':'Part'}</span><span>${assessment?'How well do you understand it?':'How confident are you with it?'}</span></div>`+topics.map(x=>`<div class="c-plan-level"><span>${escape(x.name)}</span><div class="c-level-pick" role="radiogroup" aria-label="Understanding of ${escape(x.name)}">${[1,2,3,4,5].map(n=>`<button type="button" role="radio" aria-checked="${x.level===n}" class="${x.level===n?'is-active':''} lvl-${n}" data-level-topic="${escape(x.name)}" data-level="${n}" title="${Plan.LEVELS[n]}">${n}<small>${Plan.LEVELS[n]}</small></button>`).join('')}</div></div>`).join(''):'';
+  // New generated steps replace the old generated ones. Your own steps stay, and any
+  // session you already checked off stays checked if it is still in the new plan.
+  function mergePlanSteps(oldSteps,planSteps){
+    const doneText=new Set(oldSteps.filter(s=>s.kind==='plan'&&s.done).map(s=>s.text));
+    return [...oldSteps.filter(s=>s.kind!=='plan'),...planSteps.map(s=>doneText.has(s.text)?{...s,done:true}:s)].slice(0,80);
+  }
+  const planMeta=plan=>({size:plan.meta.size,dailyMinutes:plan.meta.dailyMinutes,start:plan.meta.start,topics:plan.meta.topics});
+
   // ---------- Add / edit dialog ----------
-  let editingWorkId=null,workDay=null,workLetter=null,workFromBlock=false,dueTouched=false;
+  let editingWorkId=null,workDay=null,workLetter=null,workFromBlock=false,dueTouched=false,workLevelDraft={};
+  function workPlanInput(){
+    const type=$('workType').value,due=$('workDue').value;
+    return {type,topics:Plan.parseTopics($('workPlanTopics').value,workLevelDraft),size:Plan.defaultSize(type),dailyMinutes:Number($('workPlanDaily').value)||45,due,today:todayKey()};
+  }
+  // The plan lives inside the add form: type topics, tap levels, press Enter — one save.
+  function renderWorkPlan(){
+    const type=$('workType').value,assessment=Plan.isAssessment(type);
+    $('workPlanAfterLabel').textContent=assessment?'Make a study plan':'Make a work plan (spread it over several days)';
+    $('workPlanTopicsLabel').textContent=assessment?'What’s on it? One topic per line (optional — you can add these later)':'Parts or sections, one per line (optional)';
+    const on=$('workPlanAfter').checked&&!$('workPlanAfterWrap').hidden;
+    $('workPlanFields').hidden=!on;
+    if(!on)return;
+    const opts=workPlanInput();
+    $('workPlanLevels').innerHTML=levelPickerHTML(opts.topics,assessment);
+    if(!validSchoolDate(opts.due)){$('workPlanSummary').textContent='Pick a due date to see the plan.';return;}
+    if(opts.due<opts.today){$('workPlanSummary').textContent='That due date has passed, so no plan will be made.';return;}
+    const plan=Plan.buildPlan(opts);
+    $('workPlanSummary').innerHTML=`<strong>${plan.steps.length} study sessions</strong> from ${escape(shortDate(plan.meta.start))} to ${escape(shortDate(opts.due))} · about ${mins(Math.round(plan.meta.totalMinutes/Math.max(1,plan.meta.days)))} a day${plan.warning?`<br><span class="c-plan-warning-inline">${escape(plan.warning)}</span>`:''}`;
+  }
   function fillClassSelect(){ $('workClass').innerHTML='ABCDEF'.split('').map(l=>`<option value="${l}">${l} · ${escape(profile.classes[l].name||'Unnamed class')}</option>`).join(''); }
   function renderDueChips(){
     const letter=$('workClass').value,from=$('workSchoolDate').value||todayKey();
@@ -463,14 +492,14 @@
     $('dueChips').innerHTML=chips.map(([label,k])=>`<button type="button" class="c-chip ${cur===k?'is-active':''}" data-due="${k}">${label} <small>${escape(fmt(parseDate(k),{weekday:'short',month:'short',day:'numeric'}))}</small></button>`).join('');
     return n1;
   }
-  function suggestDue(){const n1=renderDueChips();if(!editingWorkId&&!dueTouched){$('workDue').value=n1||Plan.addDays($('workSchoolDate').value||todayKey(),1);renderDueChips();}}
+  function suggestDue(){const n1=renderDueChips();if(!editingWorkId&&!dueTouched){$('workDue').value=n1||Plan.addDays($('workSchoolDate').value||todayKey(),1);renderDueChips();}renderWorkPlan();}
   function showWorkError(msg){$('workError').textContent=msg;$('workError').hidden=!msg;}
   function resetWorkForm(){
     $('workForm').reset();editingWorkId=null;dueTouched=false;showWorkError('');
     fillClassSelect();$('workClass').value=workLetter||'A';$('workBlock').value=workLetter||'A';
     $('workSchoolDate').value=workDay||todayKey();
     $('workDelete').hidden=true;$('workSave').textContent='Add to planner';$('workSaveAnother').hidden=false;$('workFormHeading').textContent=workFromBlock?'Add classwork':'New assignment';
-    $('workPlanAfter').checked=planByDefault.includes($('workType').value);$('workPlanAfterWrap').hidden=false;
+    $('workPlanAfter').checked=planByDefault.includes($('workType').value);$('workPlanAfterWrap').hidden=false;workLevelDraft={};$('workPlanDaily').value=45;
     suggestDue();
   }
   function displayWorkItems(){
@@ -511,7 +540,7 @@
     $('workTitle').value=item.cannon.title||'';$('workType').value=item.cannon.type||'Assignment';
     $('workDue').value=item.date;$('workNotes').value=item.notes||'';
     $('workSave').textContent='Save changes';$('workSaveAnother').hidden=true;$('workDelete').hidden=false;$('workFormHeading').textContent='Edit classwork';
-    $('workPlanAfterWrap').hidden=item.cannon.steps.length>0;$('workPlanAfter').checked=false;
+    $('workPlanAfterWrap').hidden=item.cannon.steps.length>0;$('workPlanAfter').checked=false;workLevelDraft={};$('workPlanTopics').value='';renderWorkPlan();
     renderDueChips();displayWorkItems();
   }
   function buildTaskFromForm(old,id){
@@ -536,13 +565,24 @@
     try{
       const previous=editingWorkId?findTask(editingWorkId):null;
       const task=buildTaskFromForm(previous,editingWorkId||newId());
+      let planNote='';
+      if($('workPlanAfter').checked&&!$('workPlanAfterWrap').hidden&&task.date>=todayKey()){
+        const plan=Plan.buildPlan(workPlanInput());
+        task.cannon.steps=mergePlanSteps(task.cannon.steps,plan.steps);task.cannon.plan=planMeta(plan);
+        planNote=` with a ${plan.steps.length}-session plan`;
+      }else if(previous?.cannon.plan&&previous.date!==task.date&&task.date>=todayKey()&&task.cannon.steps.some(s=>s.kind==='plan')){
+        // Due date moved: re-spread the existing plan to the new date, keeping what you checked off.
+        const old=previous.cannon.plan;
+        const plan=Plan.buildPlan({type:task.cannon.type,topics:old.topics,size:old.size,dailyMinutes:old.dailyMinutes,due:task.date,today:todayKey()});
+        task.cannon.steps=mergePlanSteps(task.cannon.steps,plan.steps);task.cannon.plan=planMeta(plan);
+        planNote=' — study plan moved to the new date';
+      }
       const saved=await storeSchoolTask(task);
-      const planAfter=!previous&&$('workPlanAfter').checked&&!addAnother;
       render();
-      if(addAnother){const keepClass=$('workClass').value,keepType=$('workType').value;resetWorkForm();$('workClass').value=keepClass;$('workType').value=keepType;suggestDue();displayWorkItems();$('workTitle').focus();alertUser(`Added “${saved.cannon.title}”.`,{label:'Undo',run:()=>deleteTasks([saved.id],'Removed.')});return;}
-      if(planAfter){$('workDialog').close();openPrep(saved.id,true);return;}
+      if(addAnother){const keepClass=$('workClass').value,keepType=$('workType').value;resetWorkForm();$('workClass').value=keepClass;$('workType').value=keepType;$('workPlanAfter').checked=planByDefault.includes(keepType);suggestDue();displayWorkItems();$('workTitle').focus();alertUser(`Added “${saved.cannon.title}”${planNote}.`,{label:'Undo',run:()=>deleteTasks([saved.id],'Removed.')});return;}
       if(workFromBlock){resetWorkForm();displayWorkItems();}else $('workDialog').close();
-      alertUser(previous?'Changes saved.':`Added “${saved.cannon.title}” — due ${shortDate(saved.date)}.`,previous?null:{label:'Undo',run:()=>deleteTasks([saved.id],'Removed.')});
+      const hasPlan=saved.cannon.steps.length>0;
+      alertUser(previous?`Changes saved${planNote}.`:`Added “${saved.cannon.title}”${planNote}.`,hasPlan&&planNote?{label:'View plan',run:()=>{if($('workDialog').open)$('workDialog').close();openPrep(saved.id)}}:previous?null:{label:'Undo',run:()=>deleteTasks([saved.id],'Removed.')});
     }catch(e){showWorkError(e.message||'Could not save. Check your connection.');}
     finally{btn.disabled=false;}
   }
@@ -551,9 +591,14 @@
   $('workExisting').addEventListener('click',e=>{const b=e.target.closest('[data-edit-work]');if(b)editWork(b.dataset.editWork)});
   $('workNew').addEventListener('click',()=>{resetWorkForm();displayWorkItems();$('workTitle').focus();});
   $('workClass').addEventListener('change',()=>{$('workBlock').value=$('workClass').value;suggestDue();});
-  $('workType').addEventListener('change',()=>{if(!editingWorkId)$('workPlanAfter').checked=planByDefault.includes($('workType').value);});
-  $('workDue').addEventListener('input',()=>{dueTouched=true;renderDueChips();});
-  $('dueChips').addEventListener('click',e=>{const b=e.target.closest('[data-due]');if(!b)return;$('workDue').value=b.dataset.due;dueTouched=true;renderDueChips();});
+  $('workType').addEventListener('change',()=>{if(!editingWorkId)$('workPlanAfter').checked=planByDefault.includes($('workType').value);renderWorkPlan();});
+  $('workPlanAfter').addEventListener('change',renderWorkPlan);
+  for(const id of ['workPlanTopics','workPlanDaily'])$(id).addEventListener('input',renderWorkPlan);
+  $('workPlanLevels').addEventListener('click',e=>{const b=e.target.closest('[data-level-topic]');if(!b)return;workLevelDraft[b.dataset.levelTopic]=Number(b.dataset.level);renderWorkPlan();});
+  // Enter in the topics box adds a new line; Ctrl/Cmd+Enter saves everything.
+  $('workPlanTopics').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();submitWork(false);}});
+  $('workDue').addEventListener('input',()=>{dueTouched=true;renderDueChips();renderWorkPlan();});
+  $('dueChips').addEventListener('click',e=>{const b=e.target.closest('[data-due]');if(!b)return;$('workDue').value=b.dataset.due;dueTouched=true;renderDueChips();renderWorkPlan();});
   $('workDelete').addEventListener('click',()=>{if(!editingWorkId)return;const id=editingWorkId;resetWorkForm();if(!workFromBlock)$('workDialog').close();deleteTasks([id]);});
   $('trackerNew').addEventListener('click',openNewWork);
   $('sideNewWork').addEventListener('click',openNewWork);
@@ -579,7 +624,7 @@
     $('planDaily').value=plan?.dailyMinutes||45;
     $('planStart').value='';
     $('planBuilder').open=openBuilder||false;
-    renderPrep();renderPlanBuilder();
+    renderPrep();renderPlanBuilder();syncPlanButton();
     if(!$('prepDialog').open)openDialog('prepDialog');
     if(openBuilder)setTimeout(()=>$('planTopics').focus(),30);
   }
@@ -644,7 +689,7 @@
   function renderPlanBuilder(){
     const {t,opts}=currentPlanInput();if(!t)return;
     const assessment=Plan.isAssessment(t.cannon.type);
-    $('planLevels').innerHTML=opts.topics.length?`<div class="c-plan-levels-head"><span>${assessment?'Topic':'Part'}</span><span>${assessment?'How well do you understand it?':'How confident are you with it?'}</span></div>`+opts.topics.map(x=>`<div class="c-plan-level"><span>${escape(x.name)}</span><div class="c-level-pick" role="radiogroup" aria-label="Understanding of ${escape(x.name)}">${[1,2,3,4,5].map(n=>`<button type="button" role="radio" aria-checked="${x.level===n}" class="${x.level===n?'is-active':''} lvl-${n}" data-level-topic="${escape(x.name)}" data-level="${n}" title="${Plan.LEVELS[n]}">${n}<small>${Plan.LEVELS[n]}</small></button>`).join('')}</div></div>`).join(''):'';
+    $('planLevels').innerHTML=levelPickerHTML(opts.topics,assessment);
     if(t.date<todayKey()){$('planPreview').innerHTML='<p class="c-form-error">This is already past its due date. Change the due date (Edit details) to build a plan.</p>';$('planApply').disabled=true;return;}
     $('planApply').disabled=false;
     const plan=Plan.buildPlan(opts);
@@ -656,15 +701,18 @@
   }
   $('planLevels').addEventListener('click',e=>{const b=e.target.closest('[data-level-topic]');if(!b)return;levelDraft[b.dataset.levelTopic]=Number(b.dataset.level);renderPlanBuilder();});
   for(const id of ['planTopics','planSize','planDaily','planStart'])$(id).addEventListener('input',renderPlanBuilder);
+  // While the plan editor is open, "Save plan" sits in the dialog's bottom bar so it is always visible.
+  function syncPlanButton(){const open=$('planBuilder').open;$('planApply').hidden=!open;$('prepComplete').hidden=open;$('prepEdit').hidden=open;}
+  $('planBuilder').addEventListener('toggle',()=>{syncPlanButton();if($('planBuilder').open)renderPlanBuilder();});
+  $('planBuilder').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)&&!$('planApply').disabled){e.preventDefault();$('planApply').click();}});
   $('planApply').addEventListener('click',()=>{
     const {t,opts}=currentPlanInput();if(!t)return;
     const plan=Plan.buildPlan(opts);
     const hadPlan=t.cannon.steps.some(s=>s.kind==='plan');
     mutatePrep(n=>{
-      // Custom steps you added yourself are kept; the old generated plan is replaced.
-      n.cannon.steps=[...n.cannon.steps.filter(s=>s.kind!=='plan'),...plan.steps].slice(0,80);
-      n.cannon.plan={size:plan.meta.size,dailyMinutes:plan.meta.dailyMinutes,start:plan.meta.start,topics:plan.meta.topics};
-    }).then(()=>{$('planBuilder').open=false;$('prepDialog').querySelector('.c-dialog-body').scrollTop=0;alertUser(hadPlan?'Plan rebuilt.':`Plan ready: ${plan.steps.length} sessions. They’ll show up in Today’s prep.`);});
+      n.cannon.steps=mergePlanSteps(n.cannon.steps,plan.steps);
+      n.cannon.plan=planMeta(plan);
+    }).then(()=>{$('planBuilder').open=false;syncPlanButton();$('prepDialog').querySelector('.c-dialog-body').scrollTop=0;alertUser(hadPlan?'Plan rebuilt.':`Plan ready: ${plan.steps.length} sessions. They’ll show up in Today’s prep.`);});
   });
 
   // ---------- Week navigation, classes, day overrides, notes ----------
