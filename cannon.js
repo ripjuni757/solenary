@@ -134,7 +134,15 @@
   let chosen=dateKey(new Date())<knownMin?knownMin:dateKey(new Date());
   let week=monday(parseDate(chosen));
   let toastTimer;
-  function alertUser(message){let el=$('toast');el.textContent=message;el.hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.hidden=true,3000)}
+  let toastHandler=null;
+  // Toasts can carry one action (e.g., Undo). Messages with an action stay up longer.
+  function alertUser(message,action){
+    const el=$('toast'),btn=$('toastAction');
+    $('toastText').textContent=message;el.hidden=false;
+    toastHandler=action?.run||null;btn.hidden=!action;btn.textContent=action?.label||'Undo';
+    clearTimeout(toastTimer);toastTimer=setTimeout(()=>{el.hidden=true;toastHandler=null},action?7000:3000);
+  }
+  $('toastAction').addEventListener('click',()=>{const run=toastHandler;toastHandler=null;$('toast').hidden=true;clearTimeout(toastTimer);if(run)run();});
   function normClass(raw){return {name:String(raw?.name??'').slice(0,140),teacher:String(raw?.teacher??'').slice(0,120),room:String(raw?.room??'').slice(0,80),subject:SUBJECTS.includes(raw?.subject)?raw.subject:''}}
   function normalize(saved){const base=defaults(); if(!saved||saved.version!==1)return base;
     for(const l of 'ABCDEF')base.classes[l]=normClass(saved.classes?.[l]);
@@ -160,6 +168,28 @@
   // A school assignment is a normal Solenary task with school metadata.
   // This means Daily Compass, the main calendar, and the Upper School planner all
   // observe the same per-user completion state; no new SQL table is needed.
+  // v13 adds cannon.progress (manual 0–100), cannon.steps (checklist / study plan)
+  // and cannon.plan (the inputs used to build the plan) inside the same JSON.
+  const Plan=window.SolenaryStudyPlan;
+  if(!Plan){boot.textContent='Study-plan module failed to load. Reload the page.';return;}
+  const todayKey=()=>dateKey(new Date());
+  const validKeyOrNull=k=>validSchoolDate(k)?k:null;
+  function normSteps(raw){
+    if(!Array.isArray(raw))return [];
+    return raw.slice(0,80).filter(s=>s&&typeof s==='object'&&String(s.text||'').trim()).map((s,i)=>({
+      id:/^[a-zA-Z0-9_-]{1,40}$/.test(String(s.id||''))?String(s.id):'s'+i,
+      text:String(s.text).trim().slice(0,160),date:validKeyOrNull(s.date),
+      minutes:Math.min(600,Math.max(0,Math.round(Number(s.minutes)||0))),done:s.done===true,kind:s.kind==='plan'?'plan':'custom'}));
+  }
+  function normPlan(raw){
+    if(!raw||typeof raw!=='object')return null;
+    return {size:Plan.SIZES[raw.size]?raw.size:'medium',dailyMinutes:Math.min(480,Math.max(10,Number(raw.dailyMinutes)||45)),start:validKeyOrNull(raw.start),
+      topics:Array.isArray(raw.topics)?raw.topics.slice(0,30).map(t=>({name:String(t?.name||'').slice(0,80),level:Math.min(5,Math.max(1,Number(t?.level)||3))})).filter(t=>t.name):[]};
+  }
+  function normSchoolTask(t){
+    if(!t||typeof t.title!=='string'||!t.cannon||!validSchoolDate(t.cannon.schoolDate)||!/^[A-F]$/.test(t.cannon.block)||!validSchoolDate(t.date))return null;
+    return {...t,cannon:{...t.cannon,progress:Math.min(100,Math.max(0,Math.round(Number(t.cannon.progress)||0))),steps:normSteps(t.cannon.steps),plan:normPlan(t.cannon.plan)}};
+  }
   async function refreshSchoolTasks(){
     const list=[];
     for(let offset=0;;offset+=400){
@@ -171,30 +201,25 @@
       list.push(...(data||[]));
       if(!data||data.length<400)break;
     }
-    schoolTasks=list.map(row=>row.task)
-      .filter(t=>t&&typeof t.title==='string'&&t.cannon&&validSchoolDate(t.cannon.schoolDate)&&/^[A-F]$/.test(t.cannon.block));
+    schoolTasks=list.map(row=>normSchoolTask(row.task)).filter(Boolean);
   }
   try {await refreshSchoolTasks();}
   catch(e){boot.textContent='Could not load your school assignments: '+(e.message||'Database error');return;}
   const schoolTasksFor=(day,letter)=>schoolTasks.filter(t=>t.cannon.schoolDate===day&&t.cannon.block===letter);
-  const schoolTaskDue=(day)=>schoolTasks.filter(t=>t.date===day).sort((a,b)=>a.title.localeCompare(b.title));
   const schoolTaskKinds=['Assignment','Homework','Quiz','Test','Exam','Project','Reading','Presentation','Class note'];
+  const planByDefault=['Quiz','Test','Exam','Project','Presentation'];
   const taskHeading=t=>t.cannon?.title||t.title;
-  function buildTaskFromForm(old,id){
-    const type=$('workType').value;
-    const workTitle=$('workTitle').value.trim().slice(0,140);
-    const dueDate=$('workDue').value;
-    const detail=$('workNotes').value.trim().slice(0,3000);
-    if(!schoolTaskKinds.includes(type)||!workTitle||!validSchoolDate(dueDate))throw new Error('Add a title and valid due date.');
-    const letter=$('workBlock').value,schoolDate=$('workSchoolDate').value;
-    if(!/^[A-F]$/.test(letter)||!validSchoolDate(schoolDate))throw new Error('Select a valid school class block.');
-    const cname=profile.classes[letter].name||('Block '+letter);
-    return {...(old||{}),id,title:`${type}: ${workTitle} · ${cname}`.slice(0,160),date:dueDate,kind:'task',category:'study',priority:old?.priority||'normal',allDay:true,start:'09:00',end:'10:00',reminder:'none',location:profile.classes[letter].room||'',notes:detail,completed:Boolean(old?.completed),fixed:true,cannon:{schoolDate,block:letter,type,title:workTitle}};
-  }
+  const className=letter=>profile.classes[letter]?.name||('Block '+letter);
+  const findTask=id=>schoolTasks.find(t=>t.id===id);
+  const newId=()=>schoolTaskPrefix+(globalThis.crypto?.randomUUID?.()||Date.now()+'-'+Math.random().toString(36).slice(2));
+  // Writes one task and updates the local copy (no full reload, so checking things off feels instant).
   async function storeSchoolTask(task){
-    const {error}=await client.from('daymark_tasks').upsert({user_id:USER_ID,task_id:task.id,task,updated_at:new Date().toISOString()},{onConflict:'user_id,task_id'});
+    const clean=normSchoolTask(task);if(!clean)throw new Error('Invalid assignment');
+    const {error}=await client.from('daymark_tasks').upsert({user_id:USER_ID,task_id:clean.id,task:clean,updated_at:new Date().toISOString()},{onConflict:'user_id,task_id'});
     if(error)throw error;
-    await refreshSchoolTasks();
+    const i=schoolTasks.findIndex(t=>t.id===clean.id);
+    if(i>=0)schoolTasks[i]=clean;else schoolTasks.push(clean);
+    return clean;
   }
   let saving=false,saveQueued=false;
   async function saveProfile(){
@@ -230,7 +255,7 @@
   }
   function course(label,time,k,spec){
     const c=profile.classes[label]||emptyClass(),drop=matchingDrop(spec,label),count=schoolTasksFor(k,label).length;
-    const entries=schoolTasksFor(k,label).sort((a,b)=>a.date.localeCompare(b.date));
+    const entries=schoolTasksFor(k,label).sort((a,b)=>Number(a.completed)-Number(b.completed)||a.date.localeCompare(b.date));
     const detail=[c.name&&drop?`${label} · ${c.name}`:'',c.teacher,c.room].filter(Boolean).join(' • ');
     const result=block(drop?'drop':'course',time,drop?drop.label:`${label} · ${c.name||'Add class name'}`,detail||'Click to add classwork or edit this block');
     result.letter=label;result.day=k;result.count=count;result.entries=entries.slice(0,2);result.drop=Boolean(drop);return result;
@@ -253,23 +278,46 @@
     return [...base,course(sequence[0],'8:25–9:35',k,spec),course(sequence[1],'9:40–10:50',k,spec),block('lunch','10:50–11:35','Lunch'),course(sequence[2],'11:40–12:50',k,spec),block('flex','12:55–1:40',flex),course(sequence[3],'1:45–2:55',k,spec),block('flex','3:00–3:45','Office Hours')];
   }
   const months=d=>fmt(d,{month:'long',year:'numeric'});
+  // ---------- Small helpers for dates relative to the class rotation ----------
+  // Dates on which a block actually meets (not dropped, not a closed day).
+  function meetsOn(k,letter){const spec=daySpec(k);return schoolBlocks(k,spec).some(r=>r.letter===letter&&!r.drop)}
+  function nextMeetings(letter,fromKey,count=2,limit=45){
+    const out=[];let d=parseDate(fromKey);
+    for(let i=0;i<limit&&out.length<count;i++){d=plusDays(d,1);const k=dateKey(d);if(meetsOn(k,letter))out.push(k);}
+    return out;
+  }
+  function lastMeetingOnOrBefore(letter,k,limit=14){
+    let d=parseDate(k);
+    for(let i=0;i<=limit;i++){const key=dateKey(d);if(meetsOn(key,letter))return key;d=plusDays(d,-1);}
+    return null;
+  }
+  const shortDate=k=>fmt(parseDate(k),{weekday:'short',month:'short',day:'numeric'});
+  function relativeDue(k){
+    const n=Plan.daysBetween(todayKey(),k);
+    if(n===0)return 'due today';if(n===1)return 'due tomorrow';if(n===-1)return 'was due yesterday';
+    if(n<0)return `${-n} days overdue`;if(n<7)return `due ${fmt(parseDate(k),{weekday:'long'})}`;return `in ${n} days`;
+  }
+  const bar=(pct,extra='')=>`<span class="c-progress ${extra}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="${pct}% done"><span style="width:${pct}%"></span></span>`;
+  const mins=m=>m>=60?`${Math.floor(m/60)} h${m%60?` ${m%60} min`:''}`:`${m} min`;
+
+  // ---------- Week grid + daily details ----------
   function render(){
     const end=plusDays(week,6);const sameMonth=week.getMonth()===end.getMonth();
     $('weekRange').textContent=sameMonth?`${fmt(week,{month:'long'})} ${week.getDate()}–${end.getDate()}, ${week.getFullYear()}`:`${fmt(week,{month:'short',day:'numeric'})} – ${fmt(end,{month:'short',day:'numeric',year:'numeric'})}`;
-    $('weekStatus').textContent=dateKey(week)==='2026-11-09' ? 'School update: Math and World Language drops switched November 10–13 for the November 12 conference. Tap a class to view assignments.' : 'Use the arrows to move week by week. Click a school day to edit its priorities or schedule.';
+    $('weekStatus').textContent=dateKey(week)==='2026-11-09' ? 'School update: Math and World Language drops switched November 10–13 for the November 12 conference. Tap a class to view assignments.' : 'Click a class block to add work for that class, or a day heading to edit its priorities or schedule.';
     let html='';
     for(let i=0;i<5;i++){
       const d=plusDays(week,i), k=dateKey(d), spec=daySpec(k), active=k===chosen;
       const dayName=fmt(d,{weekday:'long'});
       const dayTitle=spec?modeName[spec.mode]||'School day':'Rotation not in reference';
       const rows=schoolBlocks(k,spec);
-      html+=`<article class="c-day ${active?'is-selected':''}" data-day="${k}">
+      html+=`<article class="c-day ${active?'is-selected':''} ${k===todayKey()?'is-today':''}" data-day="${k}">
         <button type="button" class="c-day-header" data-select="${k}" aria-pressed="${active}" aria-label="Select ${escape(dayName)}, ${escape(k)}">
-          <span class="c-day-name">${escape(dayName.toUpperCase())}</span><div class="c-day-date">${escape(fmt(d,{month:'short',day:'numeric'}))}</div>
+          <span class="c-day-name">${escape(dayName.toUpperCase())}${k===todayKey()?' · TODAY':''}</span><div class="c-day-date">${escape(fmt(d,{month:'short',day:'numeric'}))}</div>
           <div class="c-day-daytype">${escape(dayTitle)}</div>${active?'<span class="c-selected-badge">SELECTED DAY</span>':''}
         </button>
         <div class="c-day-drop ${!spec?.drop?'none':''}">${escape(spec?.drop|| (spec?'No Drop':'Schedule not yet entered')).replaceAll('\n','<br>')}</div>
-        <div class="c-day-blocks">${!spec?'<p class="c-no-reference">No verified day rotation for this date.<br>Select this day and choose “Edit selected date” to set it.</p>':rows.map(r=>r.letter?`<button type="button" class="c-block c-block-button ${r.drop?'drop':''}" data-work-day="${k}" data-work-block="${r.letter}" title="Open ${escape(r.letter)} block on ${k}" aria-label="Edit ${escape(r.letter)} block ${k}"><span class="c-time">${escape(r.time)}</span><span class="c-name">${escape(r.name)}</span>${r.extra?`<span class="c-extra">${escape(r.extra)}</span>`:''}${r.entries?.length?`<span class="c-work-tasks">${r.entries.map(t=>`<span class="c-work-mini ${t.completed?'is-done':''}">${t.completed?'✓ ':''}${escape(t.cannon.type)} · ${escape(taskHeading(t))}<em>${escape(fmt(parseDate(t.date),{month:'short',day:'numeric'}))}</em></span>`).join('')}</span>`:''}<span class="c-work-count">${r.count?`${r.count} item${r.count===1?'':'s'} · Edit ↗`:'＋ Add classwork'}</span></button>`:`<div class="c-block ${escape(r.type)}"><div class="c-time">${escape(r.time||'SCHEDULE NOTICE')}</div><div class="c-name">${escape(r.name)}</div>${r.extra?`<div class="c-extra">${escape(r.extra)}</div>`:''}</div>`).join('')}${spec?.notice&&!['closed','winterm','assembly'].includes(spec.mode)?`<div class="c-block special"><div class="c-name">${escape(spec.notice)}</div></div>`:''}</div>
+        <div class="c-day-blocks">${!spec?'<p class="c-no-reference">No verified day rotation for this date.<br>Select this day and choose “Edit selected date” to set it.</p>':rows.map(r=>r.letter?blockButton(r,k):`<div class="c-block ${escape(r.type)}"><div class="c-time">${escape(r.time||'SCHEDULE NOTICE')}</div><div class="c-name">${escape(r.name)}</div>${r.extra?`<div class="c-extra">${escape(r.extra)}</div>`:''}</div>`).join('')}${spec?.notice&&!['closed','winterm','assembly'].includes(spec.mode)?`<div class="c-block special"><div class="c-name">${escape(spec.notice)}</div></div>`:''}${dueBadges(k)}</div>
         </article>`;
     }
     $('weekGrid').innerHTML=html;
@@ -279,67 +327,352 @@
     const daily=profile.daily[chosen]||{priorities:['','',''],notes:''};
     for(let j=0;j<3;j++)$('priority'+(j+1)).value=daily.priorities?.[j]||'';
     $('dailyNotes').value=daily.notes||'';
-    const endDue=dateKey(plusDays(parseDate(chosen),6));
-    const relevant=schoolTasks.filter(t=>t.date>=chosen&&t.date<=endDue).sort((a,b)=>a.date.localeCompare(b.date)||a.title.localeCompare(b.title));
-    $('schoolworkWindow').textContent=`${fmt(day,{month:'short',day:'numeric'})} – ${fmt(parseDate(endDue),{month:'short',day:'numeric'})}`;
-    $('schoolworkSummary').innerHTML=relevant.length?relevant.map(t=>`<div class="c-work-summary-row"><button type="button" data-summary-id="${escape(t.id)}" class="c-work-summary-open"><span class="c-work-type">${escape(t.cannon.type)}</span><strong>${escape(taskHeading(t))}</strong><small>${escape(profile.classes[t.cannon.block]?.name||('Block '+t.cannon.block))} · ${escape(fmt(parseDate(t.date),{month:'short',day:'numeric'}))}</small></button><label class="c-check-label"><input type="checkbox" data-task-toggle="${escape(t.id)}" ${t.completed?'checked':''} aria-label="Mark ${escape(taskHeading(t))} complete"><span>Done</span></label></div>`).join(''):'<p class="c-no-work">No upcoming schoolwork entered. Click a class block above to add an assignment, quiz, test, or exam.</p>';
-  
+    renderTracker();
   }
-  let editingWorkId=null,workDay=null,workLetter=null;
-  function resetWorkForm(){ $('workForm').reset();$('workDue').value=workDay;$('workSchoolDate').value=workDay;$('workBlock').value=workLetter;editingWorkId=null;$('workDelete').hidden=true;$('workSave').textContent='Add to planner';}
+  function blockButton(r,k){
+    const mini=r.entries?.length?`<span class="c-work-tasks">${r.entries.map(t=>{const p=Plan.progressOf(t);return `<span class="c-work-mini ${t.completed?'is-done':''}">${t.completed?'✓ ':''}${escape(t.cannon.type)} · ${escape(taskHeading(t))}<em>Due ${escape(fmt(parseDate(t.date),{month:'short',day:'numeric'}))}${!t.completed&&p?` · ${p}%`:''}</em>${!t.completed&&p?bar(p,'c-progress-thin'):''}</span>`}).join('')}</span>`:'';
+    return `<button type="button" class="c-block c-block-button ${r.drop?'drop':''}" data-work-day="${k}" data-work-block="${r.letter}" title="Open ${escape(r.letter)} block on ${k}" aria-label="Classwork for ${escape(r.letter)} block, ${k}"><span class="c-time">${escape(r.time)}</span><span class="c-name">${escape(r.name)}</span>${r.extra?`<span class="c-extra">${escape(r.extra)}</span>`:''}${mini}<span class="c-work-count">${r.count?`${r.count} item${r.count===1?'':'s'} · Open ↗`:'＋ Add classwork'}</span></button>`;
+  }
+  // Tests/quizzes/projects due on a day are flagged at the bottom of that day, even if added from another block.
+  function dueBadges(k){
+    const due=schoolTasks.filter(t=>t.date===k&&!t.completed&&t.cannon.schoolDate!==k&&['Quiz','Test','Exam','Project','Presentation'].includes(t.cannon.type));
+    return due.map(t=>`<button type="button" class="c-due-flag" data-open-prep="${escape(t.id)}"><strong>DUE · ${escape(t.cannon.type.toUpperCase())}</strong>${escape(taskHeading(t))} <em>${escape(className(t.cannon.block))} · ${Plan.progressOf(t)}% ready</em></button>`).join('');
+  }
+
+  // ---------- Assignment tracker ----------
+  let trackerFilter='upcoming';
+  function trackerBuckets(){
+    const today=todayKey(),cls=$('trackerClass').value;
+    const pool=schoolTasks.filter(t=>t.cannon.type!=='Class note'&&(!cls||t.cannon.block===cls));
+    return {
+      // “To do” = everything not finished; overdue work floats to the top so it can’t hide.
+      upcoming:pool.filter(t=>!t.completed).sort((a,b)=>a.date.localeCompare(b.date)||a.title.localeCompare(b.title)),
+      overdue:pool.filter(t=>!t.completed&&t.date<today).sort((a,b)=>a.date.localeCompare(b.date)),
+      done:pool.filter(t=>t.completed).sort((a,b)=>b.date.localeCompare(a.date)),
+      all:[...pool].sort((a,b)=>a.date.localeCompare(b.date))
+    };
+  }
+  function renderClassFilter(){
+    const sel=$('trackerClass'),cur=sel.value;
+    sel.innerHTML='<option value="">All classes</option>'+'ABCDEF'.split('').map(l=>`<option value="${l}">${l} · ${escape(profile.classes[l].name||'Unnamed class')}</option>`).join('');
+    sel.value=cur;
+  }
+  function trackerRow(t){
+    const today=todayKey(),p=Plan.progressOf(t),pace=Plan.pace(t,today),late=!t.completed&&t.date<today;
+    const steps=t.cannon.steps,doneSteps=steps.filter(s=>s.done).length;
+    const planLabel=steps.length?`${doneSteps}/${steps.length} steps`:(Plan.isAssessment(t.cannon.type)?'＋ Study plan':'Track progress');
+    return `<div class="c-trow ${t.completed?'is-done':''} ${late?'is-late':''}" data-row="${escape(t.id)}">
+      <label class="c-trow-check"><input type="checkbox" data-task-toggle="${escape(t.id)}" ${t.completed?'checked':''} aria-label="Mark ${escape(taskHeading(t))} complete"></label>
+      <button type="button" class="c-trow-main" data-open-prep="${escape(t.id)}">
+        <span class="c-trow-title"><span class="c-work-type">${escape(t.cannon.type)}</span><strong>${escape(taskHeading(t))}</strong></span>
+        <small>${escape(className(t.cannon.block))} · ${escape(shortDate(t.date))} · <span class="${late?'c-late-text':''}">${t.completed?'completed':escape(relativeDue(t.date))}</span></small>
+        <span class="c-trow-progress">${bar(p,pace?'tone-'+pace.tone:'')}<span class="c-progress-label">${p}%${pace&&!t.completed?` · <span class="tone-text-${pace.tone}">${escape(pace.label)}</span>`:''}</span></span>
+      </button>
+      <div class="c-trow-actions">
+        <button type="button" class="c-chip-button" data-open-prep="${escape(t.id)}" data-open-builder="${steps.length?'':'1'}">${escape(planLabel)}</button>
+        <button type="button" class="c-icon-button" data-edit-task="${escape(t.id)}" aria-label="Edit ${escape(taskHeading(t))}" title="Edit">✎</button>
+        <button type="button" class="c-icon-button c-icon-danger" data-delete-task="${escape(t.id)}" aria-label="Delete ${escape(taskHeading(t))}" title="Delete">🗑</button>
+      </div></div>`;
+  }
+  function renderTracker(){
+    renderClassFilter();
+    const b=trackerBuckets(),today=todayKey();
+    for(const tab of $('trackerTabs').querySelectorAll('[data-filter]')){
+      const f=tab.dataset.filter;tab.setAttribute('aria-selected',String(f===trackerFilter));tab.classList.toggle('is-active',f===trackerFilter);
+      tab.querySelector('span').textContent=b[f].length?b[f].length:'';
+      tab.classList.toggle('has-alert',f==='overdue'&&b.overdue.length>0);
+    }
+    const list=b[trackerFilter];
+    const empty={upcoming:'Nothing to do. Press “New assignment” (or N) to add homework, a test, or a project.',overdue:'Nothing overdue — nice work.',done:'Completed work will show up here.',all:'No schoolwork yet. Press “New assignment” to add your first one.'}[trackerFilter];
+    $('trackerList').innerHTML=list.length?list.map(trackerRow).join(''):`<p class="c-no-work">${empty}</p>`;
+    $('clearCompleted').hidden=!(trackerFilter==='done'&&list.length);
+    // Overview: everything due in the next 14 days (including what you already finished).
+    const horizon=Plan.addDays(today,13);
+    const window14=schoolTasks.filter(t=>t.cannon.type!=='Class note'&&t.date>=today&&t.date<=horizon);
+    const avg=window14.length?Math.round(window14.reduce((s,t)=>s+Plan.progressOf(t),0)/window14.length):0;
+    const thisWeek=b.upcoming.filter(t=>t.date>=today&&t.date<=Plan.addDays(today,6)).length;
+    const assess=b.upcoming.filter(t=>Plan.isAssessment(t.cannon.type)&&t.date>=today&&t.date<=horizon);
+    const next=assess[0];
+    $('trackerOverview').innerHTML=`<div class="c-overview-top"><div><div class="c-eyebrow">NEXT 14 DAYS</div><div class="c-overview-number">${avg}<small>%</small></div><div class="c-overview-caption">average progress across ${window14.length} item${window14.length===1?'':'s'}</div></div>
+      <ul class="c-overview-stats"><li><strong>${thisWeek}</strong> due this week</li><li class="${b.overdue.length?'is-alert':''}"><strong>${b.overdue.length}</strong> overdue</li><li><strong>${assess.length}</strong> test${assess.length===1?'':'s'} / quiz${assess.length===1?'':'zes'} ahead</li></ul></div>
+      ${bar(avg,'c-progress-lg')}
+      ${next?`<button type="button" class="c-next-assessment" data-open-prep="${escape(next.id)}"><span class="c-eyebrow">NEXT ASSESSMENT</span><strong>${escape(next.cannon.type)}: ${escape(taskHeading(next))}</strong><small>${escape(className(next.cannon.block))} · ${escape(relativeDue(next.date))} · ${Plan.progressOf(next)}% ready${next.cannon.steps.length?'':' · no study plan yet'}</small></button>`:''}`;
+    renderTodayPrep();
+  }
+  function renderTodayPrep(){
+    const today=todayKey(),rows=[];
+    for(const t of schoolTasks){
+      if(t.completed)continue;
+      for(const s of t.cannon.steps)if(s.date&&s.date<=today&&(!s.done||s.date===today))rows.push({t,s});
+    }
+    rows.sort((a,b)=>Number(a.s.done)-Number(b.s.done)||a.s.date.localeCompare(b.s.date)||a.t.date.localeCompare(b.t.date));
+    const left=rows.filter(r=>!r.s.done).reduce((m,r)=>m+(r.s.minutes||0),0);
+    $('todayPrepTotal').textContent=rows.length?(left?`about ${mins(left)} left`:'all done for today ✓'):'';
+    $('todayPrep').innerHTML=rows.length?rows.slice(0,12).map(({t,s})=>`<label class="c-prep-row ${s.done?'is-done':''}"><input type="checkbox" data-step-toggle="${escape(t.id)}|${escape(s.id)}" ${s.done?'checked':''}><span><strong>${escape(s.text)}</strong><small>${escape(t.cannon.type)} · ${escape(taskHeading(t))}${s.minutes?` · ${s.minutes} min`:''}${s.date<today?` · <span class="c-late-text">catch up from ${escape(fmt(parseDate(s.date),{weekday:'short'}))}</span>`:''}</small></span></label>`).join('')+(rows.length>12?`<p class="c-muted-small">+ ${rows.length-12} more — open an assignment to see its full plan.</p>`:'')
+      :'<p class="c-no-work">No study sessions scheduled for today. Open a test or project and choose “Build a study plan” to get a day-by-day schedule.</p>';
+  }
+  $('trackerTabs').addEventListener('click',e=>{const b=e.target.closest('[data-filter]');if(!b)return;trackerFilter=b.dataset.filter;renderTracker();});
+  $('trackerClass').addEventListener('change',renderTracker);
+
+  // ---------- Completion, deletion (with undo) ----------
+  async function toggleSchoolTask(id,checked,input){
+    const current=findTask(id);if(!current)return;
+    if(input)input.disabled=true;
+    try{await storeSchoolTask({...current,completed:checked,completedAt:checked?new Date().toISOString():null});render();refreshOpenDialogs();
+      if(checked)alertUser(`Completed: ${taskHeading(current)}`,{label:'Undo',run:()=>toggleSchoolTask(id,false)});}
+    catch(e){if(input)input.checked=!checked;alertUser('Completion save failed: '+(e.message||'network error'));}
+    finally{if(input)input.disabled=false;}
+  }
+  async function deleteTasks(ids,label){
+    const removed=schoolTasks.filter(t=>ids.includes(t.id));if(!removed.length)return;
+    schoolTasks=schoolTasks.filter(t=>!ids.includes(t.id));render();refreshOpenDialogs();
+    try{
+      for(let i=0;i<ids.length;i+=150){const {error}=await client.from('daymark_tasks').delete().eq('user_id',USER_ID).in('task_id',ids.slice(i,i+150));if(error)throw error;}
+      alertUser(label||`Deleted “${taskHeading(removed[0])}”.`,{label:'Undo',run:async()=>{
+        try{const {error}=await client.from('daymark_tasks').upsert(removed.map(t=>({user_id:USER_ID,task_id:t.id,task:t,updated_at:new Date().toISOString()})),{onConflict:'user_id,task_id'});if(error)throw error;
+          schoolTasks.push(...removed);render();refreshOpenDialogs();alertUser('Restored.');}
+        catch(e){alertUser('Could not restore: '+(e.message||'connection error'));}
+      }});
+    }catch(e){schoolTasks.push(...removed);render();refreshOpenDialogs();alertUser('Delete failed: '+(e.message||'Connection error'));}
+  }
+  $('clearCompleted').addEventListener('click',()=>{const ids=trackerBuckets().done.map(t=>t.id);deleteTasks(ids,`Cleared ${ids.length} completed item${ids.length===1?'':'s'}.`)});
+  // One delegated handler for every list that shows assignments.
+  document.addEventListener('click',e=>{
+    const del=e.target.closest('[data-delete-task]');
+    if(del){e.preventDefault();const id=del.dataset.deleteTask;if(prepId===id)$('prepDialog').close();if(editingWorkId===id)resetWorkForm();deleteTasks([id]);return;}
+    const edit=e.target.closest('[data-edit-task]');
+    if(edit){e.preventDefault();const t=findTask(edit.dataset.editTask);if(t){if($('prepDialog').open)$('prepDialog').close();openWork(t.cannon.schoolDate,t.cannon.block,t.id);}return;}
+    const prep=e.target.closest('[data-open-prep]');
+    if(prep){e.preventDefault();openPrep(prep.dataset.openPrep,prep.dataset.openBuilder==='1');}
+  });
+  document.addEventListener('change',e=>{
+    if(e.target.matches('[data-task-toggle]'))toggleSchoolTask(e.target.dataset.taskToggle,e.target.checked,e.target);
+    else if(e.target.matches('[data-step-toggle]')){const [id,sid]=e.target.dataset.stepToggle.split('|');toggleStep(id,sid,e.target.checked,e.target);}
+  });
+
+  // ---------- Add / edit dialog ----------
+  let editingWorkId=null,workDay=null,workLetter=null,workFromBlock=false,dueTouched=false;
+  function fillClassSelect(){ $('workClass').innerHTML='ABCDEF'.split('').map(l=>`<option value="${l}">${l} · ${escape(profile.classes[l].name||'Unnamed class')}</option>`).join(''); }
+  function renderDueChips(){
+    const letter=$('workClass').value,from=$('workSchoolDate').value||todayKey();
+    const [n1,n2]=nextMeetings(letter,from<todayKey()?todayKey():from);
+    const chips=[];
+    if(n1)chips.push(['Next class',n1]);if(n2)chips.push(['Class after',n2]);
+    for(const c of [['Tomorrow',Plan.addDays(todayKey(),1)],['In 1 week',Plan.addDays(todayKey(),7)]])if(!chips.some(x=>x[1]===c[1]))chips.push(c);
+    const cur=$('workDue').value;
+    $('dueChips').innerHTML=chips.map(([label,k])=>`<button type="button" class="c-chip ${cur===k?'is-active':''}" data-due="${k}">${label} <small>${escape(fmt(parseDate(k),{weekday:'short',month:'short',day:'numeric'}))}</small></button>`).join('');
+    return n1;
+  }
+  function suggestDue(){const n1=renderDueChips();if(!editingWorkId&&!dueTouched){$('workDue').value=n1||Plan.addDays($('workSchoolDate').value||todayKey(),1);renderDueChips();}}
+  function showWorkError(msg){$('workError').textContent=msg;$('workError').hidden=!msg;}
+  function resetWorkForm(){
+    $('workForm').reset();editingWorkId=null;dueTouched=false;showWorkError('');
+    fillClassSelect();$('workClass').value=workLetter||'A';$('workBlock').value=workLetter||'A';
+    $('workSchoolDate').value=workDay||todayKey();
+    $('workDelete').hidden=true;$('workSave').textContent='Add to planner';$('workSaveAnother').hidden=false;$('workFormHeading').textContent=workFromBlock?'Add classwork':'New assignment';
+    $('workPlanAfter').checked=planByDefault.includes($('workType').value);$('workPlanAfterWrap').hidden=false;
+    suggestDue();
+  }
   function displayWorkItems(){
+    $('workExistingWrap').hidden=!workFromBlock;
+    if(!workFromBlock)return;
     const entries=schoolTasksFor(workDay,workLetter).sort((a,b)=>a.date.localeCompare(b.date));
-    $('workExisting').innerHTML=entries.length?entries.map(t=>`<div class="c-work-existing-row"><button type="button" data-edit-work="${escape(t.id)}" class="c-work-existing-edit"><strong>${escape(t.cannon.type)}: ${escape(taskHeading(t))}</strong><small>Due ${escape(fmt(parseDate(t.date),{month:'short',day:'numeric',year:'numeric'}))}${t.completed?' · Completed':''}</small></button><label class="c-check-label"><input type="checkbox" data-task-toggle="${escape(t.id)}" ${t.completed?'checked':''} aria-label="Complete ${escape(taskHeading(t))}"><span>Done</span></label></div>`).join(''):'<p class="c-no-work">Nothing added to this block yet.</p>';
+    $('workExisting').innerHTML=entries.length?entries.map(t=>{const p=Plan.progressOf(t);return `<div class="c-work-existing-row ${editingWorkId===t.id?'is-editing':''}"><label class="c-trow-check"><input type="checkbox" data-task-toggle="${escape(t.id)}" ${t.completed?'checked':''} aria-label="Complete ${escape(taskHeading(t))}"></label><button type="button" data-edit-work="${escape(t.id)}" class="c-work-existing-edit"><strong>${escape(t.cannon.type)}: ${escape(taskHeading(t))}</strong><small>Due ${escape(fmt(parseDate(t.date),{month:'short',day:'numeric',year:'numeric'}))}${t.completed?' · Completed':` · ${p}%`}</small>${t.completed?'':bar(p,'c-progress-thin')}</button><button type="button" class="c-chip-button" data-open-prep="${escape(t.id)}">Progress</button><button type="button" class="c-icon-button c-icon-danger" data-delete-task="${escape(t.id)}" aria-label="Delete ${escape(taskHeading(t))}" title="Delete">🗑</button></div>`}).join(''):'<p class="c-no-work">Nothing added to this block yet.</p>';
   }
   function openWork(day,letter,id=null){
-    workDay=day;workLetter=letter;chosen=day;week=monday(parseDate(chosen));render();
-    const c=profile.classes[letter],spec=daySpec(day),drop=matchingDrop(spec,letter);
-    $('workDialogTitle').textContent=`${letter} Block · ${c.name||'Unnamed class'}`;
-    $('workDialogDescription').textContent=`${fmt(parseDate(day),{weekday:'long',month:'long',day:'numeric'})}${drop?' · '+drop.label:''} · Personal classwork saved to Solenary`;
+    workFromBlock=Boolean(day);workLetter=letter;workDay=day;
+    if(day){chosen=day;week=monday(parseDate(chosen));render();}
+    const c=profile.classes[letter];
+    if(workFromBlock){
+      const drop=matchingDrop(daySpec(day),letter);
+      $('workEyebrow').textContent='CLASSROOM / YOUR WORK';
+      $('workDialogTitle').textContent=`${letter} Block · ${c.name||'Unnamed class'}`;
+      $('workDialogDescription').textContent=`${fmt(parseDate(day),{weekday:'long',month:'long',day:'numeric'})}${drop?' · '+drop.label:''} · Personal classwork saved to Solenary`;
+    }else{
+      $('workEyebrow').textContent='SCHOOLWORK / QUICK ADD';
+      $('workDialogTitle').textContent='New assignment';
+      $('workDialogDescription').textContent='Pick the class and due date — Solenary suggests the next time that class meets.';
+    }
     resetWorkForm();displayWorkItems();
     if(id)editWork(id);
-    openDialog('workDialog');
+    if(!$('workDialog').open)openDialog('workDialog');
+    setTimeout(()=>$('workTitle').focus(),30);
   }
-  function editWork(id){const item=schoolTasks.find(t=>t.id===id);if(!item)return;
-    workDay=item.cannon.schoolDate;workLetter=item.cannon.block;editingWorkId=id;
-    $('workSchoolDate').value=workDay;$('workBlock').value=workLetter;
+  function openNewWork(){
+    // Default to the class you're most likely in right now: first block meeting today, else block A.
+    const today=todayKey(),rows=schoolBlocks(today,daySpec(today)).filter(r=>r.letter&&!r.drop);
+    const letter=rows[0]?.letter||'A';
+    openWork(null,letter);
+  }
+  function editWork(id){const item=findTask(id);if(!item)return;
+    workDay=workFromBlock?workDay:item.cannon.schoolDate;editingWorkId=id;showWorkError('');
+    fillClassSelect();$('workClass').value=item.cannon.block;
+    $('workSchoolDate').value=item.cannon.schoolDate;$('workBlock').value=item.cannon.block;
     $('workTitle').value=item.cannon.title||'';$('workType').value=item.cannon.type||'Assignment';
     $('workDue').value=item.date;$('workNotes').value=item.notes||'';
-    $('workSave').textContent='Save changes';$('workDelete').hidden=false;
+    $('workSave').textContent='Save changes';$('workSaveAnother').hidden=true;$('workDelete').hidden=false;$('workFormHeading').textContent='Edit classwork';
+    $('workPlanAfterWrap').hidden=item.cannon.steps.length>0;$('workPlanAfter').checked=false;
+    renderDueChips();displayWorkItems();
   }
+  function buildTaskFromForm(old,id){
+    const type=$('workType').value;
+    const workTitle=$('workTitle').value.trim().slice(0,140);
+    const dueDate=$('workDue').value;
+    const detail=$('workNotes').value.trim().slice(0,3000);
+    if(!workTitle)throw new Error('Give it a title (e.g., “Chapter 5 quiz”).');
+    if(!schoolTaskKinds.includes(type)||!validSchoolDate(dueDate))throw new Error('Pick a valid due date.');
+    const letter=$('workClass').value;
+    if(!/^[A-F]$/.test(letter))throw new Error('Pick a class.');
+    // Where the item appears on the week grid: the block you clicked, or the most recent time this class met.
+    let schoolDate=$('workSchoolDate').value;
+    if((!old&&(!workFromBlock||letter!==workLetter))||(old&&old.cannon.block!==letter))schoolDate=lastMeetingOnOrBefore(letter,old?old.cannon.schoolDate:todayKey())||(old?old.cannon.schoolDate:todayKey());
+    if(!validSchoolDate(schoolDate))throw new Error('Select a valid school class block.');
+    const cname=className(letter);
+    return {...(old||{}),id,title:`${type}: ${workTitle} · ${cname}`.slice(0,160),date:dueDate,kind:'task',category:'study',priority:old?.priority||(Plan.isAssessment(type)?'high':'normal'),allDay:true,start:'09:00',end:'10:00',reminder:old?.reminder||'none',location:profile.classes[letter].room||'',notes:detail,completed:Boolean(old?.completed),completedAt:old?.completedAt||null,fixed:true,
+      cannon:{...(old?.cannon||{}),schoolDate,block:letter,type,title:workTitle,steps:old?.cannon?.steps||[],progress:old?.cannon?.progress||0,plan:old?.cannon?.plan||null}};
+  }
+  async function submitWork(addAnother){
+    const btn=addAnother?$('workSaveAnother'):$('workSave');btn.disabled=true;showWorkError('');
+    try{
+      const previous=editingWorkId?findTask(editingWorkId):null;
+      const task=buildTaskFromForm(previous,editingWorkId||newId());
+      const saved=await storeSchoolTask(task);
+      const planAfter=!previous&&$('workPlanAfter').checked&&!addAnother;
+      render();
+      if(addAnother){const keepClass=$('workClass').value,keepType=$('workType').value;resetWorkForm();$('workClass').value=keepClass;$('workType').value=keepType;suggestDue();displayWorkItems();$('workTitle').focus();alertUser(`Added “${saved.cannon.title}”.`,{label:'Undo',run:()=>deleteTasks([saved.id],'Removed.')});return;}
+      if(planAfter){$('workDialog').close();openPrep(saved.id,true);return;}
+      if(workFromBlock){resetWorkForm();displayWorkItems();}else $('workDialog').close();
+      alertUser(previous?'Changes saved.':`Added “${saved.cannon.title}” — due ${shortDate(saved.date)}.`,previous?null:{label:'Undo',run:()=>deleteTasks([saved.id],'Removed.')});
+    }catch(e){showWorkError(e.message||'Could not save. Check your connection.');}
+    finally{btn.disabled=false;}
+  }
+  $('workForm').addEventListener('submit',e=>{e.preventDefault();submitWork(false)});
+  $('workSaveAnother').addEventListener('click',()=>submitWork(true));
+  $('workExisting').addEventListener('click',e=>{const b=e.target.closest('[data-edit-work]');if(b)editWork(b.dataset.editWork)});
+  $('workNew').addEventListener('click',()=>{resetWorkForm();displayWorkItems();$('workTitle').focus();});
+  $('workClass').addEventListener('change',()=>{$('workBlock').value=$('workClass').value;suggestDue();});
+  $('workType').addEventListener('change',()=>{if(!editingWorkId)$('workPlanAfter').checked=planByDefault.includes($('workType').value);});
+  $('workDue').addEventListener('input',()=>{dueTouched=true;renderDueChips();});
+  $('dueChips').addEventListener('click',e=>{const b=e.target.closest('[data-due]');if(!b)return;$('workDue').value=b.dataset.due;dueTouched=true;renderDueChips();});
+  $('workDelete').addEventListener('click',()=>{if(!editingWorkId)return;const id=editingWorkId;resetWorkForm();if(!workFromBlock)$('workDialog').close();deleteTasks([id]);});
+  $('trackerNew').addEventListener('click',openNewWork);
+  $('sideNewWork').addEventListener('click',openNewWork);
+  document.addEventListener('keydown',e=>{
+    if(e.key.toLowerCase()!=='n'||e.metaKey||e.ctrlKey||e.altKey)return;
+    if(document.querySelector('dialog[open]')||e.target.closest('input,textarea,select,[contenteditable]'))return;
+    e.preventDefault();openNewWork();
+  });
+
+  // ---------- Progress & study-plan dialog ----------
+  let prepId=null,levelDraft={};
+  function refreshOpenDialogs(){
+    if($('workDialog').open)displayWorkItems();
+    if($('prepDialog').open){if(findTask(prepId))renderPrep();else $('prepDialog').close();}
+  }
+  function openPrep(id,openBuilder=false){
+    const t=findTask(id);if(!t)return;
+    prepId=id;levelDraft={};
+    const plan=t.cannon.plan;
+    $('planTopics').value=plan?.topics?.map(x=>x.name).join('\n')||'';
+    for(const x of plan?.topics||[])levelDraft[x.name]=x.level;
+    $('planSize').value=plan?.size||Plan.defaultSize(t.cannon.type);
+    $('planDaily').value=plan?.dailyMinutes||45;
+    $('planStart').value='';
+    $('planBuilder').open=openBuilder||false;
+    renderPrep();renderPlanBuilder();
+    if(!$('prepDialog').open)openDialog('prepDialog');
+    if(openBuilder)setTimeout(()=>$('planTopics').focus(),30);
+  }
+  function renderPrep(){
+    const t=findTask(prepId);if(!t)return;
+    const today=todayKey(),p=Plan.progressOf(t),pace=Plan.pace(t,today),expected=Plan.expectedProgress(t,today),steps=t.cannon.steps;
+    const assessment=Plan.isAssessment(t.cannon.type);
+    $('prepEyebrow').textContent=`${t.cannon.type.toUpperCase()} · PROGRESS & PREP`;
+    $('prepTitle').textContent=taskHeading(t);
+    $('prepDescription').textContent=`${t.cannon.block} · ${className(t.cannon.block)} · due ${fmt(parseDate(t.date),{weekday:'long',month:'long',day:'numeric'})} (${t.completed?'completed':relativeDue(t.date)})`;
+    $('prepProgress').innerHTML=`<div class="c-prep-big"><span class="c-overview-number">${p}<small>%</small></span><span>${t.completed?'Completed ✓':steps.length?`${steps.filter(s=>s.done).length} of ${steps.length} steps done`:'self-reported progress'}${pace&&!t.completed?` · <span class="tone-text-${pace.tone}">${escape(pace.label)}</span>`:''}</span></div>
+      <div class="c-progress-wrap">${bar(p,'c-progress-lg '+(pace?'tone-'+pace.tone:''))}${expected!==null&&!t.completed?`<span class="c-progress-marker" style="left:${expected}%" title="Where your plan expects you to be by tonight"></span>`:''}</div>
+      ${expected!==null&&!t.completed?`<p class="c-muted-small">The marker shows where your plan expects you to be by tonight (${expected}%).</p>`:''}`;
+    $('prepManual').hidden=steps.length>0||t.completed;
+    $('prepSlider').value=t.cannon.progress;$('prepSliderValue').textContent=t.cannon.progress+'%';
+    $('prepStepsHeading').textContent=steps.some(s=>s.kind==='plan')?(assessment?'Study plan':'Work plan'):'Checklist';
+    const total=steps.reduce((m,s)=>m+(s.minutes||0),0),left=steps.filter(s=>!s.done).reduce((m,s)=>m+(s.minutes||0),0);
+    $('prepStepsMeta').textContent=total?`${mins(left)} of ${mins(total)} left`:'';
+    // Group by date so a plan reads like a calendar.
+    const groups=new Map();
+    for(const s of [...steps].sort((a,b)=>(a.date||'9999').localeCompare(b.date||'9999')))(groups.get(s.date||'')||groups.set(s.date||'',[]).get(s.date||'')).push(s);
+    $('prepSteps').innerHTML=steps.length?[...groups].map(([d,list])=>`<div class="c-step-group ${d&&d<today&&list.some(s=>!s.done)?'is-late':''} ${d===today?'is-today':''}"><div class="c-step-date">${d?(d===today?'TODAY · ':'')+escape(fmt(parseDate(d),{weekday:'short',month:'short',day:'numeric'}).toUpperCase()):'ANYTIME'}${d===t.date?' · DUE':''}</div>${list.map(s=>`<div class="c-step ${s.done?'is-done':''}"><label><input type="checkbox" data-step-toggle="${escape(t.id)}|${escape(s.id)}" ${s.done?'checked':''}><span>${escape(s.text)}${s.minutes?` <small>${s.minutes} min</small>`:''}</span></label><button type="button" class="c-icon-button" data-remove-step="${escape(s.id)}" aria-label="Remove step" title="Remove step">×</button></div>`).join('')}</div>`).join('')
+      :`<p class="c-no-work">${assessment?'No study plan yet. Open “Build a study plan” below — list what’s on it and how well you know each part.':'No steps yet. Add a few, or build a work plan below to break it into dated pieces.'}</p>`;
+    $('planBuilderLabel').textContent=steps.some(s=>s.kind==='plan')?'Rebuild the plan':assessment?'Build a study plan':'Build a work plan';
+    $('planTopicsLabel').textContent=assessment?'What’s on it? One topic, chapter, or unit per line':'Parts or sections (optional), one per line';
+    $('planBuilderHint').textContent=assessment?'Tell Solenary what’s on it and how well you know it.':'Spread the work out so nothing piles up the night before.';
+    $('prepComplete').textContent=t.completed?'Reopen':'Mark complete';
+  }
+  async function mutatePrep(change,{quiet=false}={}){
+    const t=findTask(prepId);if(!t)return;
+    const next={...t,cannon:{...t.cannon,steps:t.cannon.steps.map(s=>({...s}))}};
+    change(next);
+    try{await storeSchoolTask(next);renderPrep();render();if($('workDialog').open)displayWorkItems();}
+    catch(e){alertUser('Could not save: '+(e.message||'connection error'));renderPrep();}
+  }
+  async function toggleStep(taskId,stepId,done,input){
+    const t=findTask(taskId);if(!t)return;
+    if(input)input.disabled=true;
+    const next={...t,cannon:{...t.cannon,steps:t.cannon.steps.map(s=>s.id===stepId?{...s,done}:s)}};
+    try{await storeSchoolTask(next);render();if($('prepDialog').open)renderPrep();
+      const p=Plan.progressOf(next);if(done&&p===100&&!next.completed)alertUser(Plan.isAssessment(next.cannon.type)?'All prep done — you’re ready. 🎯':'Every step is done. Mark it complete?',Plan.isAssessment(next.cannon.type)?null:{label:'Mark complete',run:()=>toggleSchoolTask(next.id,true)});}
+    catch(e){if(input)input.checked=!done;alertUser('Could not save: '+(e.message||'connection error'));}
+    finally{if(input)input.disabled=false;}
+  }
+  let sliderTimer;
+  $('prepSlider').addEventListener('input',()=>{$('prepSliderValue').textContent=$('prepSlider').value+'%';clearTimeout(sliderTimer);sliderTimer=setTimeout(()=>mutatePrep(n=>{n.cannon.progress=Number($('prepSlider').value)}),350);});
+  $('prepSteps').addEventListener('click',e=>{const b=e.target.closest('[data-remove-step]');if(!b)return;const sid=b.dataset.removeStep;mutatePrep(n=>{n.cannon.steps=n.cannon.steps.filter(s=>s.id!==sid)});});
+  $('stepForm').addEventListener('submit',e=>{e.preventDefault();const text=$('stepText').value.trim();if(!text){$('stepText').focus();return;}
+    const date=validKeyOrNull($('stepDate').value),minutes=Math.min(600,Math.max(0,Number($('stepMinutes').value)||0));
+    mutatePrep(n=>{n.cannon.steps.push({id:'c'+Date.now().toString(36),text:text.slice(0,160),date,minutes,done:false,kind:'custom'})});
+    $('stepText').value='';$('stepMinutes').value='';$('stepText').focus();});
+  $('prepComplete').addEventListener('click',()=>{const t=findTask(prepId);if(t)toggleSchoolTask(t.id,!t.completed);});
+  $('prepEdit').addEventListener('click',()=>{const t=findTask(prepId);if(!t)return;$('prepDialog').close();openWork(null,t.cannon.block,t.id);});
+  $('prepDelete').addEventListener('click',()=>{const id=prepId;$('prepDialog').close();deleteTasks([id]);});
+
+  // Plan builder: live preview while you type.
+  function currentPlanInput(){
+    const t=findTask(prepId);
+    const topics=Plan.parseTopics($('planTopics').value,levelDraft);
+    return {t,opts:{type:t.cannon.type,topics,size:$('planSize').value,dailyMinutes:Number($('planDaily').value)||45,start:validKeyOrNull($('planStart').value),due:t.date,today:todayKey()}};
+  }
+  function renderPlanBuilder(){
+    const {t,opts}=currentPlanInput();if(!t)return;
+    const assessment=Plan.isAssessment(t.cannon.type);
+    $('planLevels').innerHTML=opts.topics.length?`<div class="c-plan-levels-head"><span>${assessment?'Topic':'Part'}</span><span>${assessment?'How well do you understand it?':'How confident are you with it?'}</span></div>`+opts.topics.map(x=>`<div class="c-plan-level"><span>${escape(x.name)}</span><div class="c-level-pick" role="radiogroup" aria-label="Understanding of ${escape(x.name)}">${[1,2,3,4,5].map(n=>`<button type="button" role="radio" aria-checked="${x.level===n}" class="${x.level===n?'is-active':''} lvl-${n}" data-level-topic="${escape(x.name)}" data-level="${n}" title="${Plan.LEVELS[n]}">${n}<small>${Plan.LEVELS[n]}</small></button>`).join('')}</div></div>`).join(''):'';
+    if(t.date<todayKey()){$('planPreview').innerHTML='<p class="c-form-error">This is already past its due date. Change the due date (Edit details) to build a plan.</p>';$('planApply').disabled=true;return;}
+    $('planApply').disabled=false;
+    const plan=Plan.buildPlan(opts);
+    if(!$('planStart').value)$('planStart').placeholder=plan.meta.start;
+    const byDay=new Map();for(const s of plan.steps)(byDay.get(s.date)||byDay.set(s.date,[]).get(s.date)).push(s);
+    $('planPreview').innerHTML=`<div class="c-plan-summary"><strong>${plan.steps.length} sessions · ${mins(plan.meta.totalMinutes)} total</strong> across ${plan.meta.days} day${plan.meta.days===1?'':'s'}, starting ${escape(shortDate(plan.meta.start))}${opts.start?'':' (suggested)'}.${assessment&&!opts.topics.length?' Add topics above for a more specific plan.':''}</div>
+      ${plan.warning?`<p class="c-plan-warning">${escape(plan.warning)}</p>`:''}
+      <ol class="c-plan-days">${[...byDay].map(([d,list])=>`<li><span class="c-step-date">${escape(fmt(parseDate(d),{weekday:'short',month:'short',day:'numeric'}).toUpperCase())}${d===t.date?' · DUE':''} <em>${list.reduce((m,s)=>m+s.minutes,0)} min</em></span><ul>${list.map(s=>`<li>${escape(s.text)} <small>${s.minutes} min</small></li>`).join('')}</ul></li>`).join('')}</ol>`;
+  }
+  $('planLevels').addEventListener('click',e=>{const b=e.target.closest('[data-level-topic]');if(!b)return;levelDraft[b.dataset.levelTopic]=Number(b.dataset.level);renderPlanBuilder();});
+  for(const id of ['planTopics','planSize','planDaily','planStart'])$(id).addEventListener('input',renderPlanBuilder);
+  $('planApply').addEventListener('click',()=>{
+    const {t,opts}=currentPlanInput();if(!t)return;
+    const plan=Plan.buildPlan(opts);
+    const hadPlan=t.cannon.steps.some(s=>s.kind==='plan');
+    mutatePrep(n=>{
+      // Custom steps you added yourself are kept; the old generated plan is replaced.
+      n.cannon.steps=[...n.cannon.steps.filter(s=>s.kind!=='plan'),...plan.steps].slice(0,80);
+      n.cannon.plan={size:plan.meta.size,dailyMinutes:plan.meta.dailyMinutes,start:plan.meta.start,topics:plan.meta.topics};
+    }).then(()=>{$('planBuilder').open=false;$('prepDialog').querySelector('.c-dialog-body').scrollTop=0;alertUser(hadPlan?'Plan rebuilt.':`Plan ready: ${plan.steps.length} sessions. They’ll show up in Today’s prep.`);});
+  });
+
+  // ---------- Week navigation, classes, day overrides, notes ----------
   $('weekGrid').addEventListener('click',e=>{
+    if(e.target.closest('[data-open-prep]'))return;
     const work=e.target.closest('[data-work-block]');
     if(work){openWork(work.dataset.workDay,work.dataset.workBlock);return;}
     const b=e.target.closest('[data-select]');if(!b)return;chosen=b.dataset.select;render();
-  });
-  $('workExisting').addEventListener('click',e=>{const b=e.target.closest('[data-edit-work]');if(b)editWork(b.dataset.editWork)});
-  $('schoolworkSummary').addEventListener('click',e=>{const b=e.target.closest('[data-summary-id]');if(!b)return;const t=schoolTasks.find(x=>x.id===b.dataset.summaryId);if(t)openWork(t.cannon.schoolDate,t.cannon.block,t.id)});
-  async function toggleSchoolTask(id,checked,input){
-    const current=schoolTasks.find(t=>t.id===id);if(!current)return;
-    input.disabled=true;
-    try{await storeSchoolTask({...current,completed:checked,completedAt:checked?new Date().toISOString():null});render();if($('workDialog').open)displayWorkItems();}
-    catch(e){input.checked=!checked;alertUser('Completion save failed: '+(e.message||'network error'));}
-    finally{input.disabled=false;}
-  }
-  for(const target of ['workExisting','schoolworkSummary'])$(target).addEventListener('change',e=>{if(e.target.matches('[data-task-toggle]'))toggleSchoolTask(e.target.dataset.taskToggle,e.target.checked,e.target)});
-  $('workNew').addEventListener('click',resetWorkForm);
-  $('workForm').addEventListener('submit',async e=>{
-    e.preventDefault();const btn=$('workSave');btn.disabled=true;
-    try{
-      const previous=editingWorkId?schoolTasks.find(t=>t.id===editingWorkId):null;
-      const id=editingWorkId||schoolTaskPrefix+(globalThis.crypto?.randomUUID?.()||Date.now()+'-'+Math.random().toString(36).slice(2));
-      const task=buildTaskFromForm(previous,id);
-      await storeSchoolTask(task);
-      displayWorkItems();resetWorkForm();render();alertUser('Saved to your Solenary account.');
-    }catch(e){alertUser('Could not save schoolwork: '+(e.message||'Connection error'));}
-    finally{btn.disabled=false;}
-  });
-  $('workDelete').addEventListener('click',async()=>{
-    if(!editingWorkId||!confirm('Delete this schoolwork item from Solenary and your calendar?'))return;
-    const btn=$('workDelete');btn.disabled=true;
-    try{const {error}=await client.from('daymark_tasks').delete().eq('user_id',USER_ID).eq('task_id',editingWorkId);if(error)throw error;await refreshSchoolTasks();resetWorkForm();displayWorkItems();render();alertUser('Schoolwork removed.');}
-    catch(e){alertUser('Delete failed: '+(e.message||'Connection error'));}
-    finally{btn.disabled=false;}
   });
   function navigate(weeks){week=plusDays(week,weeks*7);chosen=dateKey(week);render();}
   $('prevWeek').addEventListener('click',()=>navigate(-1));$('nextWeek').addEventListener('click',()=>navigate(1));
