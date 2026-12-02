@@ -8,7 +8,7 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'self'; object-src 'none'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://ixcxqqncddztdffsfewo.supabase.co wss://ixcxqqncddztdffsfewo.supabase.co; form-action 'self'; font-src 'self' data:; upgrade-insecure-requests">
   <meta name="description" content="Solenary's student-made Cannon Upper School rotating block planner">
   <title>Cannon US Planner | Solenary</title>
-  <link rel="stylesheet" href="cannon.css?v=13">
+  <link rel="stylesheet" href="cannon.css?v=13.1">
 </head>
 <body>
   <header class="c-topbar">
@@ -81,9 +81,14 @@
         <div class="c-work-form-grid c-work-form-grid-3"><label><span>Class</span><select id="workClass"></select></label><label><span>Type</span><select id="workType"><option>Assignment</option><option>Homework</option><option>Quiz</option><option>Test</option><option>Exam</option><option>Project</option><option>Reading</option><option>Presentation</option><option>Class note</option></select></label><label><span>Due date</span><input id="workDue" type="date" required></label></div>
         <div class="c-chips" id="dueChips" aria-label="Due date shortcuts"></div>
         <label><span>Details / instructions</span><textarea id="workNotes" rows="3" maxlength="3000" placeholder="Pages, essay requirements, test chapters, teacher instructions…"></textarea></label>
-        <label class="c-inline-check" id="workPlanAfterWrap"><input type="checkbox" id="workPlanAfter"> <span>Build a study plan after saving</span></label>
+        <label class="c-inline-check" id="workPlanAfterWrap"><input type="checkbox" id="workPlanAfter"> <span id="workPlanAfterLabel">Make a study plan</span></label>
+        <div id="workPlanFields" class="c-work-plan" hidden>
+          <label><span id="workPlanTopicsLabel">What’s on it? One topic per line (optional)</span><textarea id="workPlanTopics" rows="3" maxlength="2400" placeholder="Limits&#10;Derivatives&#10;Chain rule"></textarea></label>
+          <div id="workPlanLevels" class="c-plan-levels"></div>
+          <div class="c-work-plan-row"><label><span>Minutes per day</span><input id="workPlanDaily" type="number" min="10" max="480" step="5" value="45"></label><p id="workPlanSummary" class="c-plan-summary" aria-live="polite"></p></div>
+        </div>
         <p class="c-form-error" id="workError" role="alert" hidden></p>
-        <p class="c-work-helper">Saved to your account and shown in the main Solenary planner on its due date. Press <kbd>Enter</kbd> to save.</p>
+        <p class="c-work-helper">Press <kbd>Enter</kbd> to save. Shows in the main Solenary planner on its due date.</p>
         <div class="c-work-actions"><button id="workDelete" class="c-danger" type="button" hidden>Delete</button><button id="workSaveAnother" class="c-button" type="button">Save &amp; add another</button><button id="workSave" class="c-primary" type="submit">Add to planner</button></div>
       </form>
     </div>
@@ -103,18 +108,17 @@
           <div id="planLevels" class="c-plan-levels"></div>
           <div class="c-work-form-grid c-work-form-grid-3"><label><span>How big is it?</span><select id="planSize"><option value="small">Small — short quiz / a few pages</option><option value="medium">Medium — unit test / normal project</option><option value="large">Large — cumulative exam / major project</option></select></label><label><span>Minutes you can study per day</span><input id="planDaily" type="number" min="10" max="480" step="5" value="45"></label><label><span>Start on <small>(blank = suggested)</small></span><input id="planStart" type="date"></label></div>
           <div id="planPreview" class="c-plan-preview" aria-live="polite"></div>
-          <div class="c-work-actions"><button type="button" class="c-primary" id="planApply">Use this plan</button></div>
-        </div>
+                  </div>
       </details>
     </div>
-    <div class="c-dialog-actions"><button type="button" class="c-danger" id="prepDelete">Delete</button><button type="button" class="c-button" id="prepEdit">Edit details</button><button type="button" class="c-primary" id="prepComplete">Mark complete</button></div>
+    <div class="c-dialog-actions"><button type="button" class="c-danger" id="prepDelete">Delete</button><button type="button" class="c-button" id="prepEdit">Edit details</button><button type="button" class="c-button" id="prepComplete">Mark complete</button><button type="button" class="c-primary" id="planApply" hidden>Save plan</button></div>
   </dialog>
   <div class="c-toast" id="toast" role="status" hidden><span id="toastText"></span><button type="button" id="toastAction" hidden>Undo</button></div>
   <script src="supabase-config.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.118.0"></script>
   <script src="supabase-client.js"></script>
-  <script src="study-plan.js?v=13"></script>
-  <script src="cannon.js?v=13"></script>
+  <script src="study-plan.js?v=13.1"></script>
+  <script src="cannon.js?v=13.1"></script>
   <script src="usage.js"></script>
 </body>
 </html>
